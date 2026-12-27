@@ -1,0 +1,95 @@
+name: RelayVault Watch & Upload
+
+on:
+  repository_dispatch:
+    types: [process-video]
+  workflow_dispatch:
+  schedule:
+    # Checks targeted joined channels every 30 minutes (free public repo)
+    - cron: '*/30 * * * *'
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  watch_channels:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: relayvault-watcher
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install fast MTProto libraries
+        run: pip install --no-cache-dir hydrogram tgcrypto aiohttp uvloop
+
+      - name: Check targeted joined channels (never blocked by uploads)
+        env:
+          WORKER_BASE_URL: ${{ secrets.WORKER_BASE_URL }}
+          WORKER_API_KEY: ${{ secrets.WORKER_API_KEY }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_STRING_SESSION: ${{ secrets.TG_STRING_SESSION }}
+        run: |
+          if [ -n "$TG_STRING_SESSION" ]; then
+            python scripts/channel_watcher.py
+          else
+            echo "TG_STRING_SESSION not configured yet; skipping watcher."
+          fi
+
+  upload_batch:
+    needs: watch_channels
+    if: always() && (github.event_name == 'repository_dispatch' || github.event_name == 'workflow_dispatch' || needs.watch_channels.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: relayvault-uploader
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install fast MTProto libraries
+        run: pip install --no-cache-dir hydrogram tgcrypto aiohttp uvloop
+
+      - name: Run smart multi-video batch uploader
+        env:
+          WORKER_BASE_URL: ${{ secrets.WORKER_BASE_URL }}
+          WORKER_API_KEY: ${{ secrets.WORKER_API_KEY }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          BOT_TOKENS: ${{ secrets.BOT_TOKENS }}
+          TARGET_CHANNEL_ID: ${{ secrets.TARGET_CHANNEL_ID }}
+          RUNNER_REPO: ${{ github.repository }}
+          BATCH_LIMIT: '5'
+          CONCURRENCY: '2'
+          MAX_RUNTIME_SECONDS: '1200'
+        run: python scripts/relay_worker.py
+
+      - name: Auto-delete older runs & logs (keep latest 2)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          KEEP_RUNS: '2'
+        run: |
+          python - <<'EOF'
+          import json, os, urllib.request
+          repo, token, keep = os.environ["REPO"], os.environ["GH_TOKEN"], int(os.environ.get("KEEP_RUNS", "2"))
+          h = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "RelayVault"}
+          with urllib.request.urlopen(urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/runs?per_page=30", headers=h), timeout=15) as r:
+              runs = [x for x in json.loads(r.read().decode()).get("workflow_runs", []) if x.get("status") == "completed"]
+          for old in runs[keep:]:
+              try: urllib.request.urlopen(urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/runs/{old['id']}", headers=h, method="DELETE"), timeout=15).close()
+              except Exception: pass
+          EOF
