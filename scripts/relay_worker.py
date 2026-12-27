@@ -74,7 +74,7 @@ async def handle_job(http: aiohttp.ClientSession, pool: BotPool, job: dict[str, 
                 chat_id=channel_id, document=video_buf, thumb=thumb_buf,
                 file_name=filename, caption=caption, force_document=True,
             )
-            if not msg or not msg.id: raise RuntimeError("No Telegram message ID returned")
+            if not msg or not msg.id: raise RuntimeError("No message ID returned")
             if thumb_buf and bool(job.get("send_full_thumb_photo", 1)):
                 thumb_buf.seek(0)
                 await client.send_photo(chat_id=channel_id, photo=thumb_buf, reply_to_message_id=msg.id)
@@ -102,27 +102,22 @@ async def main():
     pool = BotPool(BOT_TOKENS)
     await pool.start()
     sem = asyncio.Semaphore(concurrency)
-    total_done = 0
 
     async def run_one(http: aiohttp.ClientSession, job: dict[str, Any]):
-        nonlocal total_done
         async with sem:
             try:
                 await handle_job(http, pool, job)
-                total_done += 1
             except Exception as exc:
                 await worker_post(http, "/api/queue/fail", {"id": job["id"], "error": str(exc)})
 
     try:
         async with aiohttp.ClientSession() as http:
-            # Smart JIT loop: every claim fetches 5 fresh download links just-in-time until queue empties or 50 min ends
             while time.monotonic() < deadline:
                 resp = await worker_post(http, "/api/queue/claim", {"limit": batch_limit, "runner_repo": runner_repo})
                 jobs = resp.get("jobs", [])
                 if not jobs:
                     if resp.get("has_more"):
                         continue
-                    print(f"Queue empty. Completed {total_done} video(s) in this run.")
                     break
                 await asyncio.gather(*(run_one(http, j) for j in jobs))
     finally:
