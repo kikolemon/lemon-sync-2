@@ -1,11 +1,10 @@
-name: RelayVault Watch & Upload
+name: Sync Pipeline
 
 on:
   repository_dispatch:
     types: [process-video]
   workflow_dispatch:
   schedule:
-    # Checks targeted joined channels every 30 minutes (free public repo)
     - cron: '*/30 * * * *'
 
 permissions:
@@ -13,12 +12,12 @@ permissions:
   actions: write
 
 jobs:
-  watch_channels:
+  watch:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
-      group: relayvault-watcher
+      group: sync-reader
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
@@ -27,10 +26,10 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Install fast MTProto libraries
+      - name: Install dependencies
         run: pip install --no-cache-dir hydrogram tgcrypto aiohttp uvloop
 
-      - name: Check targeted joined channels (never blocked by uploads)
+      - name: Sync index
         env:
           WORKER_BASE_URL: ${{ secrets.WORKER_BASE_URL }}
           WORKER_API_KEY: ${{ secrets.WORKER_API_KEY }}
@@ -40,17 +39,15 @@ jobs:
         run: |
           if [ -n "$TG_STRING_SESSION" ]; then
             python scripts/channel_watcher.py
-          else
-            echo "TG_STRING_SESSION not configured yet; skipping watcher."
           fi
 
-  upload_batch:
-    needs: watch_channels
-    if: always() && (github.event_name == 'repository_dispatch' || github.event_name == 'workflow_dispatch' || needs.watch_channels.result == 'success')
+  sync:
+    needs: watch
+    if: always() && (github.event_name == 'repository_dispatch' || github.event_name == 'workflow_dispatch' || needs.watch.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     concurrency:
-      group: relayvault-uploader
+      group: sync-runner
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
@@ -59,10 +56,10 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Install fast MTProto libraries
+      - name: Install dependencies
         run: pip install --no-cache-dir hydrogram tgcrypto aiohttp uvloop
 
-      - name: Run smart multi-video batch uploader
+      - name: Run batch
         env:
           WORKER_BASE_URL: ${{ secrets.WORKER_BASE_URL }}
           WORKER_API_KEY: ${{ secrets.WORKER_API_KEY }}
@@ -76,7 +73,7 @@ jobs:
           MAX_RUNTIME_SECONDS: '1200'
         run: python scripts/relay_worker.py
 
-      - name: Auto-delete older runs & logs (keep latest 2)
+      - name: Cleanup runs
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
@@ -86,7 +83,7 @@ jobs:
           python - <<'EOF'
           import json, os, urllib.request
           repo, token, keep = os.environ["REPO"], os.environ["GH_TOKEN"], int(os.environ.get("KEEP_RUNS", "2"))
-          h = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "RelayVault"}
+          h = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "SyncRunner"}
           with urllib.request.urlopen(urllib.request.Request(f"https://api.github.com/repos/{repo}/actions/runs?per_page=30", headers=h), timeout=15) as r:
               runs = [x for x in json.loads(r.read().decode()).get("workflow_runs", []) if x.get("status") == "completed"]
           for old in runs[keep:]:
