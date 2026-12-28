@@ -14,6 +14,8 @@ DEFAULT_CHANNEL_ID = int(os.environ["TARGET_CHANNEL_ID"])
 RUNNER_REPO = os.environ.get("RUNNER_REPO", "")
 MAX_RAM_BYTES = 1400 * 1024 * 1024
 DEFAULT_CAPTION = "🎬 {title}\n━━━━━━━━━━━━━━━━\n📦 Size: {size}  •  ⏱ {duration}\n📡 Mode: {mode}  •  ⚡ {speed}\n📥 Source: {source} #{msg_id}\n🤖 Runner: {repo}\n\n🆔 ID: {id}\n🔑 UID: {uid}"
+DEFAULT_DOC_CAPTION = "📄 {title}\n━━━━━━━━━━━━━━━━\n📦 Size: {size}  •  📎 {ext}\n📡 Mode: {mode}  •  ⚡ {speed}\n📥 Source: {source} #{msg_id}\n🤖 Runner: {repo}\n\n🆔 ID: {id}\n🔑 UID: {uid}"
+DEFAULT_THUMB_CAPTION = "🖼 Thumbnail Preview\n🎬 {title}\n📦 {thumb_size}  •  📅 {date}\n🆔 {id}  •  🔑 {uid}"
 
 def clean_filename(name: str) -> str:
     return re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", name).strip()[:120] or "video.mp4"
@@ -159,20 +161,33 @@ async def _process_job(http: aiohttp.ClientSession, pool: BotPool, job: dict[str
     channel_id = int(job.get("target_channel_id") or DEFAULT_CHANNEL_ID)
     bot_label, client = pool.next()
 
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "mp4"
+    today_utc = time.strftime("%Y-%m-%d", time.gmtime())
     base_ctx = {
         "title": str(job.get("title") or job.get("video_uid") or filename),
+        "filename": filename,
+        "ext": ext,
         "uid": str(job.get("video_uid") or ""),
         "id": str(job.get("external_id") or ""),
         "size": fmt_bytes(video_bytes),
+        "size_mb": f"{video_bytes / (1024 * 1024):.2f}",
+        "thumb_size": fmt_bytes(thumb_bytes) if thumb_bytes else "0 B",
         "duration": fmt_dur(dur_sec),
         "source": str(src_name),
         "msg_id": str(job.get("source_message_id") or ""),
+        "folder": str(job.get("folder_uid") or "unassigned"),
+        "date": today_utc,
         "mode": mode,
         "repo": RUNNER_REPO or "runner",
         "bot": bot_label,
         "speed": "measuring…",
     }
-    tpl = str(job.get("caption_template") or DEFAULT_CAPTION)
+    legacy_tpl = str(job.get("caption_template") or DEFAULT_CAPTION)
+    video_tpl = str(job.get("video_caption_template") or legacy_tpl or DEFAULT_CAPTION)
+    doc_tpl = str(job.get("doc_caption_template") or legacy_tpl or DEFAULT_DOC_CAPTION)
+    thumb_tpl = str(job.get("thumb_caption_template") or DEFAULT_THUMB_CAPTION)
+    v_label = str(job.get("video_mode_label") if job.get("video_mode_label") is not None else "Streamable Video").strip() or "Streamable Video"
+    d_label = str(job.get("doc_mode_label") if job.get("doc_mode_label") is not None else "Original File").strip() or "Original File"
 
     for attempt in range(3):
         try:
@@ -180,13 +195,13 @@ async def _process_job(http: aiohttp.ClientSession, pool: BotPool, job: dict[str
             primary_msg_id = 0
             video_msg_id = 0
             file_id = ""
-            sent_captions: list[tuple[int, str, str]] = []
+            sent_captions: list[tuple[int, str, str, str]] = []
 
             video_buf.seek(0)
             if thumb_buf: thumb_buf.seek(0)
 
             if mode == "video":
-                cap = render_caption(tpl, {**base_ctx, "mode": "🎬 Video (Stream)"})
+                cap = render_caption(video_tpl, {**base_ctx, "mode": v_label})
                 t0 = time.monotonic()
                 v_msg = await client.send_video(
                     chat_id=channel_id, video=video_buf, thumb=thumb_buf,
@@ -195,10 +210,10 @@ async def _process_job(http: aiohttp.ClientSession, pool: BotPool, job: dict[str
                 spd = round((video_bytes / (1024 * 1024)) / max(0.05, time.monotonic() - t0), 2)
                 if v_msg and v_msg.id:
                     primary_msg_id = video_msg_id = v_msg.id
-                    sent_captions.append((v_msg.id, "🎬 Video (Stream)", f"{spd} MB/s"))
+                    sent_captions.append((v_msg.id, video_tpl, v_label, f"{spd} MB/s"))
                 file_id = v_msg.video.file_id if v_msg and v_msg.video else ""
             elif mode == "both":
-                v_cap = render_caption(tpl, {**base_ctx, "mode": "🎬 Video (Stream)"})
+                v_cap = render_caption(video_tpl, {**base_ctx, "mode": v_label})
                 t_v = time.monotonic()
                 v_msg = await client.send_video(
                     chat_id=channel_id, video=video_buf, thumb=thumb_buf,
@@ -207,10 +222,9 @@ async def _process_job(http: aiohttp.ClientSession, pool: BotPool, job: dict[str
                 v_spd = round((video_bytes / (1024 * 1024)) / max(0.05, time.monotonic() - t_v), 2)
                 if v_msg and v_msg.id:
                     video_msg_id = v_msg.id
-                    sent_captions.append((v_msg.id, "🎬 Video (Stream)", f"{v_spd} MB/s"))
+                    sent_captions.append((v_msg.id, video_tpl, v_label, f"{v_spd} MB/s"))
 
-                d_label = "📄 Document (File)"
-                d_cap = render_caption(tpl, {**base_ctx, "mode": d_label})
+                d_cap = render_caption(doc_tpl, {**base_ctx, "mode": d_label})
                 t_d = time.monotonic()
                 d_msg_id, d_file_id = await send_raw_file(
                     client, channel_id, video_buf, filename, d_cap,
@@ -219,11 +233,10 @@ async def _process_job(http: aiohttp.ClientSession, pool: BotPool, job: dict[str
                 d_spd = round((video_bytes / (1024 * 1024)) / max(0.05, time.monotonic() - t_d), 2)
                 if d_msg_id:
                     primary_msg_id = d_msg_id
-                    sent_captions.append((d_msg_id, d_label, f"{d_spd} MB/s"))
+                    sent_captions.append((d_msg_id, doc_tpl, d_label, f"{d_spd} MB/s"))
                 file_id = d_file_id or (v_msg.video.file_id if v_msg and v_msg.video else "")
             else:
-                d_label = "📄 Document (File)"
-                cap = render_caption(tpl, {**base_ctx, "mode": d_label})
+                cap = render_caption(doc_tpl, {**base_ctx, "mode": d_label})
                 t0 = time.monotonic()
                 d_msg_id, d_file_id = await send_raw_file(
                     client, channel_id, video_buf, filename, cap,
@@ -231,7 +244,7 @@ async def _process_job(http: aiohttp.ClientSession, pool: BotPool, job: dict[str
                 spd = round((video_bytes / (1024 * 1024)) / max(0.05, time.monotonic() - t0), 2)
                 if d_msg_id:
                     primary_msg_id = d_msg_id
-                    sent_captions.append((d_msg_id, d_label, f"{spd} MB/s"))
+                    sent_captions.append((d_msg_id, doc_tpl, d_label, f"{spd} MB/s"))
                 file_id = d_file_id
 
             if not primary_msg_id: raise RuntimeError("No message ID returned")
@@ -241,12 +254,7 @@ async def _process_job(http: aiohttp.ClientSession, pool: BotPool, job: dict[str
 
             if thumb_buf and bool(job.get("send_full_thumb_photo", 1)):
                 thumb_buf.seek(0)
-                thumb_cap = (
-                    f"🖼 Thumbnail Preview\n"
-                    f"🎬 {base_ctx['title']}\n"
-                    f"📦 {fmt_bytes(thumb_bytes)}  •  🆔 {base_ctx['id']}\n"
-                    f"🔑 {base_ctx['uid']}"
-                )[:1024]
+                thumb_cap = render_caption(thumb_tpl, {**base_ctx, "mode": "Thumbnail", "speed": f"{speed_mbps} MB/s"})
                 await client.send_photo(
                     chat_id=channel_id,
                     photo=thumb_buf,
@@ -254,9 +262,9 @@ async def _process_job(http: aiohttp.ClientSession, pool: BotPool, job: dict[str
                     reply_to_message_id=(video_msg_id or primary_msg_id),
                 )
 
-            if "{speed}" in tpl:
-                for mid, mlabel, mspd in sent_captions:
-                    final_cap = render_caption(tpl, {**base_ctx, "mode": mlabel, "speed": mspd})
+            for mid, mtpl, mlabel, mspd in sent_captions:
+                if "{speed}" in mtpl:
+                    final_cap = render_caption(mtpl, {**base_ctx, "mode": mlabel, "speed": mspd})
                     try: await client.edit_message_caption(chat_id=channel_id, message_id=mid, caption=final_cap)
                     except Exception: pass
 
