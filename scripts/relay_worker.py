@@ -13,9 +13,9 @@ BOT_TOKENS = [t.strip() for t in os.environ["BOT_TOKENS"].split(",") if t.strip(
 DEFAULT_CHANNEL_ID = int(os.environ["TARGET_CHANNEL_ID"])
 RUNNER_REPO = os.environ.get("RUNNER_REPO", "")
 MAX_RAM_BYTES = 1400 * 1024 * 1024
-DEFAULT_CAPTION = "🎬 {title}\n━━━━━━━━━━━━━━━━\n📦 {size}  •  ⏱ {duration}  •  ⚡ {speed}\n📡 Mode: {mode}\n📥 Source: {source} #{msg_id}\n🤖 Runner: {repo}\n\n🆔 ID: {id}\n🔑 UID: {uid}"
-DEFAULT_DOC_CAPTION = "📄 {title}\n━━━━━━━━━━━━━━━━\n📦 {size}  •  ⏱ {duration}  •  ⚡ {speed}\n📡 Mode: {mode}\n📥 Source: {source} #{msg_id}\n🤖 Runner: {repo}\n\n🆔 ID: {id}\n🔑 UID: {uid}"
-DEFAULT_THUMB_CAPTION = "🖼 Thumbnail Preview\n🎬 {title}\n📦 {thumb_size}  •  📅 {date}\n🆔 {id}  •  🔑 {uid}"
+DEFAULT_CAPTION = "🎬 {title}\n━━━━━━━━━━━━━━━━\n📦 {size} • ⏱ {duration} • ⚡ {speed}\n📡 Mode: {mode}\n📥 Source: {source} #{msg_id}\n🤖 Runner: {repo}\n\n🆔 ID: {id}\n🔑 UID: {uid}"
+DEFAULT_DOC_CAPTION = "📄 {title}\n━━━━━━━━━━━━━━━━\n📦 {size} • ⏱ {duration} • ⚡ {speed}\n📡 Mode: {mode}\n📥 Source: {source} #{msg_id}\n🤖 Runner: {repo}\n\n🆔 ID: {id}\n🔑 UID: {uid}"
+DEFAULT_THUMB_CAPTION = "🖼 {title}\n📦 {thumb_size} • 📅 {date}"
 
 def clean_filename(name: str) -> str:
     return re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", name).strip()[:120] or "video.mp4"
@@ -170,6 +170,7 @@ async def _process_job(http: aiohttp.ClientSession, pool: BotPool, job: dict[str
     base_ctx = {
         "title": str(job.get("title") or job.get("video_uid") or filename),
         "filename": filename,
+        "serial": str(job.get("serial_number") or ""),
         "ext": ext,
         "uid": str(job.get("video_uid") or ""),
         "id": str(job.get("external_id") or ""),
