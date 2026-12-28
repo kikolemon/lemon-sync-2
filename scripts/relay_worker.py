@@ -13,8 +13,8 @@ BOT_TOKENS = [t.strip() for t in os.environ["BOT_TOKENS"].split(",") if t.strip(
 DEFAULT_CHANNEL_ID = int(os.environ["TARGET_CHANNEL_ID"])
 RUNNER_REPO = os.environ.get("RUNNER_REPO", "")
 MAX_RAM_BYTES = 1400 * 1024 * 1024
-DEFAULT_CAPTION = "🎬 {title}\n━━━━━━━━━━━━━━━━\n📦 Size: {size}  •  ⏱ {duration}\n📡 Mode: {mode}  •  ⚡ {speed}\n📥 Source: {source} #{msg_id}\n🤖 Runner: {repo}\n\n🆔 ID: {id}\n🔑 UID: {uid}"
-DEFAULT_DOC_CAPTION = "📄 {title}\n━━━━━━━━━━━━━━━━\n📦 Size: {size}  •  📎 {ext}\n📡 Mode: {mode}  •  ⚡ {speed}\n📥 Source: {source} #{msg_id}\n🤖 Runner: {repo}\n\n🆔 ID: {id}\n🔑 UID: {uid}"
+DEFAULT_CAPTION = "🎬 {title}\n━━━━━━━━━━━━━━━━\n📦 {size}  •  ⏱ {duration}  •  ⚡ {speed}\n📡 Mode: {mode}\n📥 Source: {source} #{msg_id}\n🤖 Runner: {repo}\n\n🆔 ID: {id}\n🔑 UID: {uid}"
+DEFAULT_DOC_CAPTION = "📄 {title}\n━━━━━━━━━━━━━━━━\n📦 {size}  •  ⏱ {duration}  •  ⚡ {speed}\n📡 Mode: {mode}\n📥 Source: {source} #{msg_id}\n🤖 Runner: {repo}\n\n🆔 ID: {id}\n🔑 UID: {uid}"
 DEFAULT_THUMB_CAPTION = "🖼 Thumbnail Preview\n🎬 {title}\n📦 {thumb_size}  •  📅 {date}\n🆔 {id}  •  🔑 {uid}"
 
 def clean_filename(name: str) -> str:
@@ -36,7 +36,11 @@ def fmt_dur(sec: int) -> str:
 
 def render_caption(template: str, ctx: dict[str, str]) -> str:
     out = template or DEFAULT_CAPTION
+    if "mode" in ctx:
+        out = out.replace("{mode}", str(ctx["mode"]))
     for k, v in ctx.items():
+        if k == "mode":
+            continue
         out = out.replace("{" + k + "}", str(v))
     out = re.sub(r"\s+#(?:\n|$)", lambda m: "\n" if m.group(0).endswith("\n") else "", out)
     return out.strip()[:1024]
@@ -178,7 +182,8 @@ async def _process_job(http: aiohttp.ClientSession, pool: BotPool, job: dict[str
         "folder": str(job.get("folder_uid") or "unassigned"),
         "date": today_utc,
         "mode": mode,
-        "repo": RUNNER_REPO or "runner",
+        "repo": (RUNNER_REPO.split("/")[-1] if RUNNER_REPO else "runner"),
+        "repo_full": RUNNER_REPO or "runner",
         "bot": bot_label,
         "speed": "measuring…",
     }
@@ -186,8 +191,8 @@ async def _process_job(http: aiohttp.ClientSession, pool: BotPool, job: dict[str
     video_tpl = str(job.get("video_caption_template") or legacy_tpl or DEFAULT_CAPTION)
     doc_tpl = str(job.get("doc_caption_template") or legacy_tpl or DEFAULT_DOC_CAPTION)
     thumb_tpl = str(job.get("thumb_caption_template") or DEFAULT_THUMB_CAPTION)
-    v_label = str(job.get("video_mode_label") if job.get("video_mode_label") is not None else "Streamable Video").strip() or "Streamable Video"
-    d_label = str(job.get("doc_mode_label") if job.get("doc_mode_label") is not None else "Original File").strip() or "Original File"
+    v_label = str(job.get("video_mode_label") if job.get("video_mode_label") is not None else "{ext} • video").strip() or "{ext} • video"
+    d_label = str(job.get("doc_mode_label") if job.get("doc_mode_label") is not None else "{ext} • doc").strip() or "{ext} • doc"
 
     for attempt in range(3):
         try:
