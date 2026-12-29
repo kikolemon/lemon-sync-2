@@ -1,6 +1,11 @@
 import asyncio, io, os, re, time
 from typing import Any
 import aiohttp
+try:
+    import uvloop
+    uvloop.install()
+except Exception:
+    pass
 from hydrogram import Client
 from hydrogram.errors import FloodWait
 from hydrogram.raw import functions as raw_functions, types as raw_types
@@ -13,6 +18,8 @@ BOT_TOKENS = [t.strip() for t in os.environ["BOT_TOKENS"].split(",") if t.strip(
 DEFAULT_CHANNEL_ID = int(os.environ["TARGET_CHANNEL_ID"])
 RUNNER_REPO = os.environ.get("RUNNER_REPO", "")
 MAX_RAM_BYTES = 1400 * 1024 * 1024
+SEND_PACING_SEC = float(os.environ.get("SEND_PACING_SEC", "1.2"))
+MAX_CONCURRENT_TX = max(1, min(int(os.environ.get("MAX_CONCURRENT_TX", "4")), 8))
 DEFAULT_CAPTION = "🎬 {title}\n🆕 {name}\n━━━━━━━━━━━━━━━━\n📦 {size} • ⏱ {duration} • ⚡ {speed}\n📡 Mode: {mode}\n📥 Source: {source} #{msg_id}\n🤖 Runner: {repo}\n\n🆔 ID: {id}\n🔑 UID: {uid}"
 DEFAULT_DOC_CAPTION = "📄 {title}\n🆕 {name}\n━━━━━━━━━━━━━━━━\n📦 {size} • ⏱ {duration} • ⚡ {speed}\n📡 Mode: {mode}\n📥 Source: {source} #{msg_id}\n🤖 Runner: {repo}\n\n🆔 ID: {id}\n🔑 UID: {uid}"
 DEFAULT_THUMB_CAPTION = "🖼 {name}\n📦 {thumb_size} • 📅 {date}"
@@ -45,24 +52,25 @@ def render_caption(template: str, ctx: dict[str, str]) -> str:
     out = re.sub(r"\s+#(?:\n|$)", lambda m: "\n" if m.group(0).endswith("\n") else "", out)
     return out.strip()[:1024]
 
-async def send_raw_file(
+def extract_msg_id(resp: Any) -> int:
+    for upd in getattr(resp, "updates", []):
+        if isinstance(upd, (raw_types.UpdateMessageID, raw_types.UpdateNewMessage, raw_types.UpdateNewChannelMessage)):
+            if hasattr(upd, "id") and isinstance(upd.id, int):
+                return upd.id
+            m = getattr(upd, "message", None)
+            if m and hasattr(m, "id") and isinstance(m.id, int):
+                return m.id
+    return 0
+
+async def invoke_send_media(
     client: Client,
     chat_id: int,
-    buf: io.BytesIO,
-    filename: str,
+    media: Any,
     caption: str,
     reply_to_msg_id: int | None = None,
+    want_kind: str = "document",
 ) -> tuple[int, str]:
-    buf.seek(0)
-    buf.name = filename
     peer = await client.resolve_peer(chat_id)
-    uploaded_file = await client.save_file(buf)
-    media = raw_types.InputMediaUploadedDocument(
-        file=uploaded_file,
-        mime_type="application/octet-stream",
-        force_file=True,
-        attributes=[raw_types.DocumentAttributeFilename(file_name=filename)],
-    )
     reply_to = (
         raw_types.InputReplyToMessage(reply_to_msg_id=reply_to_msg_id)
         if reply_to_msg_id and hasattr(raw_types, "InputReplyToMessage")
@@ -77,24 +85,20 @@ async def send_raw_file(
             reply_to=reply_to,
         )
     )
-    msg_id = 0
-    for upd in getattr(resp, "updates", []):
-        if isinstance(upd, (raw_types.UpdateMessageID, raw_types.UpdateNewMessage, raw_types.UpdateNewChannelMessage)):
-            if hasattr(upd, "id") and isinstance(upd.id, int):
-                msg_id = upd.id
-                break
-            m = getattr(upd, "message", None)
-            if m and hasattr(m, "id") and isinstance(m.id, int):
-                msg_id = m.id
-                break
+    msg_id = extract_msg_id(resp)
     file_id = ""
     if msg_id:
         try:
             fetched = await client.get_messages(chat_id, msg_id)
-            if fetched and fetched.document:
-                file_id = fetched.document.file_id or ""
+            if fetched:
+                if want_kind == "video" and fetched.video:
+                    file_id = fetched.video.file_id or ""
+                elif fetched.document:
+                    file_id = fetched.document.file_id or ""
+                elif fetched.video:
+                    file_id = fetched.video.file_id or ""
         except Exception:
-            file_id = f"doc_{msg_id}"
+            file_id = f"{want_kind}_{msg_id}"
     return msg_id, file_id
 
 class BotPool:
@@ -103,7 +107,16 @@ class BotPool:
 
     async def start(self):
         for i, tok in enumerate(self.tokens):
-            c = Client(f"bot_{i}", api_id=TG_API_ID, api_hash=TG_API_HASH, bot_token=tok, in_memory=True, no_updates=True)
+            c = Client(
+                f"bot_{i}",
+                api_id=TG_API_ID,
+                api_hash=TG_API_HASH,
+                bot_token=tok,
+                in_memory=True,
+                no_updates=True,
+                workers=8,
+                max_concurrent_transmissions=MAX_CONCURRENT_TX,
+            )
             await c.start()
             self.clients.append(c)
 
@@ -142,6 +155,17 @@ async def fetch_ram(http: aiohttp.ClientSession, url: str, name: str, limit: int
     buf.seek(0)
     return buf, total
 
+SEND_LOCK = asyncio.Lock()
+LAST_SEND_TS = 0.0
+
+async def pace_send():
+    global LAST_SEND_TS
+    now = time.monotonic()
+    gap = SEND_PACING_SEC - (now - LAST_SEND_TS)
+    if gap > 0:
+        await asyncio.sleep(gap)
+    LAST_SEND_TS = time.monotonic()
+
 async def handle_job(http: aiohttp.ClientSession, pool: BotPool, job: dict[str, Any]):
     filename = clean_filename(job.get("custom_filename") or f"{job['video_uid']}.mp4")
     video_buf, video_bytes = await fetch_ram(http, job["download_url"], filename, MAX_RAM_BYTES)
@@ -156,10 +180,9 @@ async def handle_job(http: aiohttp.ClientSession, pool: BotPool, job: dict[str, 
         if thumb_buf: thumb_buf.real_close()
 
 async def _process_job(http: aiohttp.ClientSession, pool: BotPool, job: dict[str, Any], filename: str, video_buf: SafeBytesIO, video_bytes: int, thumb_buf: SafeBytesIO | None, thumb_bytes: int):
-
-    mode = str(job.get("upload_mode") or "document").lower()
+    mode = str(job.get("upload_mode") or "both").lower()
     if mode not in ("document", "video", "both"):
-        mode = "document"
+        mode = "both"
     src_name = job.get("source_channel_name") or job.get("source_channel_id") or "manual"
     dur_sec = int(job.get("duration_seconds") or 0)
     channel_id = int(job.get("target_channel_id") or DEFAULT_CHANNEL_ID)
@@ -188,7 +211,7 @@ async def _process_job(http: aiohttp.ClientSession, pool: BotPool, job: dict[str
         "repo": (RUNNER_REPO.split("/")[-1] if RUNNER_REPO else "runner"),
         "repo_full": RUNNER_REPO or "runner",
         "bot": bot_label,
-        "speed": "measuring…",
+        "speed": "0 MB/s",
     }
     legacy_tpl = str(job.get("caption_template") or DEFAULT_CAPTION)
     video_tpl = str(job.get("video_caption_template") or legacy_tpl or DEFAULT_CAPTION)
@@ -200,96 +223,103 @@ async def _process_job(http: aiohttp.ClientSession, pool: BotPool, job: dict[str
     for attempt in range(3):
         try:
             t_all = time.monotonic()
-            primary_msg_id = 0
-            video_msg_id = 0
-            file_id = ""
-            sent_captions: list[tuple[int, str, str, str]] = []
-
             video_buf.seek(0)
-            if thumb_buf: thumb_buf.seek(0)
+            video_buf.name = filename
+            uploaded_video = await client.save_file(video_buf)
+            upload_elapsed = max(0.05, time.monotonic() - t_all)
+            speed_mbps = round((video_bytes / (1024 * 1024)) / upload_elapsed, 2)
+            spd_label = f"{speed_mbps} MB/s"
 
-            if mode == "video":
-                cap = render_caption(video_tpl, {**base_ctx, "mode": v_label})
-                t0 = time.monotonic()
-                v_msg = await client.send_video(
-                    chat_id=channel_id, video=video_buf, thumb=thumb_buf,
-                    file_name=filename, duration=dur_sec, supports_streaming=True, caption=cap,
-                )
-                spd = round((video_bytes / (1024 * 1024)) / max(0.05, time.monotonic() - t0), 2)
-                if v_msg and v_msg.id:
-                    primary_msg_id = video_msg_id = v_msg.id
-                    sent_captions.append((v_msg.id, video_tpl, v_label, f"{spd} MB/s"))
-                file_id = v_msg.video.file_id if v_msg and v_msg.video else ""
-            elif mode == "both":
-                v_cap = render_caption(video_tpl, {**base_ctx, "mode": v_label})
-                t_v = time.monotonic()
-                v_msg = await client.send_video(
-                    chat_id=channel_id, video=video_buf, thumb=thumb_buf,
-                    file_name=filename, duration=dur_sec, supports_streaming=True, caption=v_cap,
-                )
-                v_spd = round((video_bytes / (1024 * 1024)) / max(0.05, time.monotonic() - t_v), 2)
-                if v_msg and v_msg.id:
-                    video_msg_id = v_msg.id
-                    sent_captions.append((v_msg.id, video_tpl, v_label, f"{v_spd} MB/s"))
-
-                d_cap = render_caption(doc_tpl, {**base_ctx, "mode": d_label})
-                t_d = time.monotonic()
-                d_msg_id, d_file_id = await send_raw_file(
-                    client, channel_id, video_buf, filename, d_cap,
-                    reply_to_msg_id=video_msg_id or None,
-                )
-                d_spd = round((video_bytes / (1024 * 1024)) / max(0.05, time.monotonic() - t_d), 2)
-                if d_msg_id:
-                    primary_msg_id = d_msg_id
-                    sent_captions.append((d_msg_id, doc_tpl, d_label, f"{d_spd} MB/s"))
-                file_id = d_file_id or (v_msg.video.file_id if v_msg and v_msg.video else "")
-            else:
-                cap = render_caption(doc_tpl, {**base_ctx, "mode": d_label})
-                t0 = time.monotonic()
-                d_msg_id, d_file_id = await send_raw_file(
-                    client, channel_id, video_buf, filename, cap,
-                )
-                spd = round((video_bytes / (1024 * 1024)) / max(0.05, time.monotonic() - t0), 2)
-                if d_msg_id:
-                    primary_msg_id = d_msg_id
-                    sent_captions.append((d_msg_id, doc_tpl, d_label, f"{spd} MB/s"))
-                file_id = d_file_id
-
-            if not primary_msg_id: raise RuntimeError("No message ID returned")
-            elapsed = max(0.05, time.monotonic() - t_all)
-            total_sent = video_bytes * (2 if mode == "both" else 1)
-            speed_mbps = round((total_sent / (1024 * 1024)) / elapsed, 2)
-
-            if thumb_buf and bool(job.get("send_full_thumb_photo", 1)):
+            uploaded_thumb = None
+            if thumb_buf and mode in ("video", "both"):
                 thumb_buf.seek(0)
-                thumb_cap = render_caption(thumb_tpl, {**base_ctx, "mode": "Thumbnail", "speed": f"{speed_mbps} MB/s"})
-                await client.send_photo(
-                    chat_id=channel_id,
-                    photo=thumb_buf,
-                    caption=thumb_cap,
-                    reply_to_message_id=(video_msg_id or primary_msg_id),
-                )
+                thumb_buf.name = f"{job['video_uid']}.jpg"
+                try: uploaded_thumb = await client.save_file(thumb_buf)
+                except Exception: uploaded_thumb = None
 
-            for mid, mtpl, mlabel, mspd in sent_captions:
-                if "{speed}" in mtpl:
-                    final_cap = render_caption(mtpl, {**base_ctx, "mode": mlabel, "speed": mspd})
-                    try: await client.edit_message_caption(chat_id=channel_id, message_id=mid, caption=final_cap)
-                    except Exception: pass
+            video_msg_id = 0
+            video_file_id = ""
+            doc_msg_id = 0
+            doc_file_id = ""
+            thumb_msg_id = 0
+            thumb_file_id = ""
 
+            async with SEND_LOCK:
+                if mode in ("video", "both"):
+                    v_cap = render_caption(video_tpl, {**base_ctx, "mode": v_label, "speed": spd_label})
+                    v_media = raw_types.InputMediaUploadedDocument(
+                        file=uploaded_video,
+                        mime_type="video/mp4",
+                        thumb=uploaded_thumb,
+                        attributes=[
+                            raw_types.DocumentAttributeVideo(
+                                duration=dur_sec,
+                                w=0,
+                                h=0,
+                                supports_streaming=True,
+                            ),
+                            raw_types.DocumentAttributeFilename(file_name=filename),
+                        ],
+                    )
+                    await pace_send()
+                    video_msg_id, video_file_id = await invoke_send_media(
+                        client, channel_id, v_media, v_cap, want_kind="video"
+                    )
+
+                if mode in ("document", "both"):
+                    d_cap = render_caption(doc_tpl, {**base_ctx, "mode": d_label, "speed": spd_label})
+                    d_media = raw_types.InputMediaUploadedDocument(
+                        file=uploaded_video,
+                        mime_type="application/octet-stream",
+                        force_file=True,
+                        attributes=[raw_types.DocumentAttributeFilename(file_name=filename)],
+                    )
+                    await pace_send()
+                    doc_msg_id, doc_file_id = await invoke_send_media(
+                        client, channel_id, d_media, d_cap,
+                        reply_to_msg_id=(video_msg_id or None),
+                        want_kind="document",
+                    )
+
+                primary_msg_id = doc_msg_id or video_msg_id
+                if not primary_msg_id: raise RuntimeError("No message ID returned")
+
+                if thumb_buf and bool(job.get("send_full_thumb_photo", 1)):
+                    thumb_buf.seek(0)
+                    thumb_cap = render_caption(thumb_tpl, {**base_ctx, "mode": "Thumbnail", "speed": spd_label})
+                    await pace_send()
+                    t_msg = await client.send_photo(
+                        chat_id=channel_id,
+                        photo=thumb_buf,
+                        caption=thumb_cap,
+                        reply_to_message_id=(video_msg_id or primary_msg_id),
+                    )
+                    if t_msg and t_msg.id:
+                        thumb_msg_id = t_msg.id
+                        thumb_file_id = t_msg.photo.file_id if t_msg.photo else ""
+
+            elapsed = max(0.05, time.monotonic() - t_all)
+            primary_file_id = doc_file_id or video_file_id
             await worker_post(http, "/api/queue/complete", {
                 "id": job["id"], "video_uid": job["video_uid"], "external_id": str(job["external_id"]),
-                "title": job["title"], "source_channel_id": job.get("source_channel_id", ""),
+                "title": job["title"], "serial_number": str(job.get("serial_number") or ""),
+                "source_channel_id": job.get("source_channel_id", ""),
                 "source_channel_name": src_name, "source_message_id": job.get("source_message_id"),
                 "target_channel_id": str(channel_id), "telegram_message_id": primary_msg_id,
-                "telegram_file_id": file_id, "bot_used": bot_label,
+                "telegram_file_id": primary_file_id,
+                "video_msg_id": video_msg_id, "video_file_id": video_file_id,
+                "doc_msg_id": doc_msg_id, "doc_file_id": doc_file_id,
+                "thumb_msg_id": thumb_msg_id, "thumb_file_id": thumb_file_id,
+                "bot_used": bot_label,
                 "runner_repo": RUNNER_REPO, "upload_speed_mbps": speed_mbps,
                 "thumb_size_bytes": thumb_bytes, "upload_duration_sec": round(elapsed, 2),
             })
+            print(f"[ok] {short_name} mode={mode} speed={speed_mbps}MB/s v={video_msg_id} d={doc_msg_id} t={thumb_msg_id}")
             return
         except FloodWait as fw:
             if attempt == 2: raise
             bot_label, client = pool.next()
-            await asyncio.sleep(min(int(fw.value) + 2, 60))
+            await asyncio.sleep(min(int(fw.value) + 2, 120))
 
 async def main():
     batch_limit = max(1, min(int(os.environ.get("BATCH_LIMIT", "5")), 15))
