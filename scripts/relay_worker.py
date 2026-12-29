@@ -341,7 +341,7 @@ async def main():
     try:
         async with aiohttp.ClientSession() as http:
             while time.monotonic() < deadline:
-                resp = await worker_post(http, "/api/queue/claim", {"limit": batch_limit, "runner_repo": RUNNER_REPO})
+                resp = await worker_post(http, "/api/queue/claim", {"limit": batch_limit, "runner_repo": RUNNER_REPO, "relay_version": "3.0"})
                 jobs = resp.get("jobs", [])
                 if not jobs:
                     if resp.get("has_more"):
