@@ -25,8 +25,30 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install dependencies
-        run: pip install --no-cache-dir hydrogram tgcrypto aiohttp uvloop
+      - name: Cache Python wheels
+        id: pycache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip-wheelhouse
+          key: rv-py312-${{ runner.os }}-${{ hashFiles('requirements.txt', '.github/workflows/relay_upload.yml') }}
+          restore-keys: |
+            rv-py312-${{ runner.os }}-
+
+      - name: Install dependencies (cached)
+        run: |
+          mkdir -p ~/.cache/pip-wheelhouse
+          if [ "${{ steps.pycache.outputs.cache-hit }}" = "true" ] && [ -n "$(ls -A ~/.cache/pip-wheelhouse/*.whl 2>/dev/null)" ]; then
+            pip install --no-index --find-links ~/.cache/pip-wheelhouse hydrogram tgcrypto aiohttp uvloop \
+              || pip install --prefer-binary hydrogram tgcrypto aiohttp uvloop
+          else
+            if pip wheel --prefer-binary --wheel-dir ~/.cache/pip-wheelhouse hydrogram tgcrypto aiohttp uvloop; then
+              pip install --no-index --find-links ~/.cache/pip-wheelhouse hydrogram tgcrypto aiohttp uvloop
+            elif [ -n "$(ls -A ~/.cache/pip-wheelhouse/*.whl 2>/dev/null)" ]; then
+              pip install --no-index --find-links ~/.cache/pip-wheelhouse hydrogram tgcrypto aiohttp uvloop
+            else
+              pip install --prefer-binary hydrogram tgcrypto aiohttp uvloop
+            fi
+          fi
 
       - name: Sync index
         env:
@@ -54,8 +76,30 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install dependencies
-        run: pip install --no-cache-dir hydrogram tgcrypto aiohttp uvloop
+      - name: Cache Python wheels
+        id: pycache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip-wheelhouse
+          key: rv-py312-${{ runner.os }}-${{ hashFiles('requirements.txt', '.github/workflows/relay_upload.yml') }}
+          restore-keys: |
+            rv-py312-${{ runner.os }}-
+
+      - name: Install dependencies (cached)
+        run: |
+          mkdir -p ~/.cache/pip-wheelhouse
+          if [ "${{ steps.pycache.outputs.cache-hit }}" = "true" ] && [ -n "$(ls -A ~/.cache/pip-wheelhouse/*.whl 2>/dev/null)" ]; then
+            pip install --no-index --find-links ~/.cache/pip-wheelhouse hydrogram tgcrypto aiohttp uvloop \
+              || pip install --prefer-binary hydrogram tgcrypto aiohttp uvloop
+          else
+            if pip wheel --prefer-binary --wheel-dir ~/.cache/pip-wheelhouse hydrogram tgcrypto aiohttp uvloop; then
+              pip install --no-index --find-links ~/.cache/pip-wheelhouse hydrogram tgcrypto aiohttp uvloop
+            elif [ -n "$(ls -A ~/.cache/pip-wheelhouse/*.whl 2>/dev/null)" ]; then
+              pip install --no-index --find-links ~/.cache/pip-wheelhouse hydrogram tgcrypto aiohttp uvloop
+            else
+              pip install --prefer-binary hydrogram tgcrypto aiohttp uvloop
+            fi
+          fi
 
       - name: Run batch
         env:
