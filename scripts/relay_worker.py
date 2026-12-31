@@ -303,6 +303,11 @@ async def _process_job(http: aiohttp.ClientSession, pool: BotPool, job: dict[str
             await worker_post(http, "/api/queue/complete", {
                 "id": job["id"], "video_uid": job["video_uid"], "external_id": str(job["external_id"]),
                 "title": job["title"], "serial_number": str(job.get("serial_number") or ""),
+                "custom_filename": str(job.get("custom_filename") or ""),
+                "file_size": int(job.get("file_size") or 0),
+                "duration_seconds": int(job.get("duration_seconds") or 0),
+                "mime_type": str(job.get("mime_type") or "video/mp4"),
+                "folder_uid": str(job.get("folder_uid") or "unassigned"),
                 "source_channel_id": job.get("source_channel_id", ""),
                 "source_channel_name": src_name, "source_message_id": job.get("source_message_id"),
                 "target_channel_id": str(channel_id), "telegram_message_id": primary_msg_id,
@@ -341,7 +346,7 @@ async def main():
     try:
         async with aiohttp.ClientSession() as http:
             while time.monotonic() < deadline:
-                resp = await worker_post(http, "/api/queue/claim", {"limit": batch_limit, "runner_repo": RUNNER_REPO, "relay_version": "3.0"})
+                resp = await worker_post(http, "/api/queue/claim", {"limit": batch_limit, "runner_repo": RUNNER_REPO, "relay_version": "3.1", "defer_meta_save": True})
                 jobs = resp.get("jobs", [])
                 if not jobs:
                     if resp.get("has_more"):
